@@ -3,30 +3,27 @@
 #     "marimo",
 #     "plotly==6.7.0",
 #     "polars==1.40.1",
-#     "anywidget==0.11.0",
-#     "traitlets==5.15.0",
 # ]
 # requires-python = ">=3.13"
 # ///
 
 import marimo
 
-__generated_with = "0.23.5"
+__generated_with = "0.23.6"
 app = marimo.App(width="medium")
 
 
 @app.cell(hide_code=True)
 def notebook_imports():
     import json
+    import math
     from pathlib import Path
 
-    import anywidget
     import marimo as mo
     import polars as pl
     import plotly.graph_objects as go
-    import traitlets
 
-    return Path, anywidget, go, json, mo, pl, traitlets
+    return Path, go, json, math, mo, pl
 
 
 @app.cell(hide_code=True)
@@ -608,297 +605,16 @@ def pdb_sequence_validation_and_effect_maps(
 
 
 @app.cell(hide_code=True)
-def widget_engineering_markdown(mo):
+def structure_python_projection_markdown(mo):
     mo.md(r"""
-    ## Interactive viewer component
+    ## Structure view (pure Python)
 
-    The viewer is an inline anywidget backed by 3Dmol.js.
-    It consumes precomputed residue effect maps and renders synchronized ribbon/surface coloring,
-    while keeping ligand/cofactor visible as ball-and-stick.
+    The figure is **static SVG** (no JavaScript, no CDN, no extra pip packages beyond this notebook’s declared stack):
+    Cα atoms are parsed from the PDB in Python, projected with **`math`**, and each consecutive backbone segment is stroked using the same residue-level effect maps as the tables above.
+    Use the **dropdowns** and read the **legend**, then scroll to the **Cα backbone plot** rendered immediately **below the legend**.
     """)
     return
 
-
-@app.cell(hide_code=True)
-def define_protein_structure_viewer_widget(anywidget, traitlets):
-    class ProteinStructureViewer(anywidget.AnyWidget):
-        pdb_text = traitlets.Unicode("").tag(sync=True)
-        pdb_chain = traitlets.Unicode("A").tag(sync=True)
-        effects_conversion_mean = traitlets.Unicode("{}").tag(sync=True)
-        effects_conversion_max = traitlets.Unicode("{}").tag(sync=True)
-        effects_chirality_mean = traitlets.Unicode("{}").tag(sync=True)
-        effects_chirality_max = traitlets.Unicode("{}").tag(sync=True)
-        color_mode = traitlets.Unicode("conversion").tag(sync=True)
-        aggregation_mode = traitlets.Unicode("mean").tag(sync=True)
-
-        _esm = r"""
-    export default {
-      async render({ model, el }) {
-        el.replaceChildren();
-        const host = document.createElement("div");
-        host.style.width = "100%";
-        host.style.height = "520px";
-        el.appendChild(host);
-
-        await new Promise((resolve, reject) => {
-          if (globalThis.$3Dmol) {
-            resolve();
-            return;
-          }
-          const script = document.createElement("script");
-          script.src = "https://cdn.jsdelivr.net/npm/3dmol@2.1.0/build/3Dmol-min.js";
-          script.onload = () => resolve();
-          script.onerror = () => reject(new Error("Failed to load 3Dmol.js"));
-          document.head.appendChild(script);
-        });
-
-        const viewer = globalThis.$3Dmol.createViewer(host, { backgroundColor: "white" });
-        const $3D = globalThis.$3Dmol;
-
-        const proteinSel = { not: { resn: ["HOH", "WAT", "H2O", "DOD"] } };
-
-        const clamp01 = (x) => Math.max(0, Math.min(1, x));
-        const lerp = (a, b, t) => a + (b - a) * t;
-
-        const interpolateRgbStops = (stops, tRaw) => {
-          const t = clamp01(tRaw);
-          let left = stops[0];
-          let right = stops[stops.length - 1];
-          for (let i = 1; i < stops.length; i++) {
-            if (t <= stops[i][0]) {
-              left = stops[i - 1];
-              right = stops[i];
-              break;
-            }
-          }
-          const denom = right[0] - left[0] || 1;
-          const localT = clamp01((t - left[0]) / denom);
-          const r = Math.round(lerp(left[1][0], right[1][0], localT));
-          const g = Math.round(lerp(left[1][1], right[1][1], localT));
-          const b = Math.round(lerp(left[1][2], right[1][2], localT));
-          return `rgb(${r}, ${g}, ${b})`;
-        };
-
-        const conversionStops = [
-          [0.0, [49, 54, 149]],
-          [0.35, [69, 117, 180]],
-          [0.5, [247, 247, 247]],
-          [0.7, [253, 174, 97]],
-          [1.0, [165, 0, 38]],
-        ];
-
-        const chiralityStops = [
-          [0.0, [94, 60, 153]],
-          [0.35, [178, 171, 210]],
-          [0.5, [247, 247, 247]],
-          [0.7, [253, 184, 99]],
-          [1.0, [230, 97, 1]],
-        ];
-
-        const tooltip = document.createElement("div");
-        tooltip.style.position = "absolute";
-        tooltip.style.pointerEvents = "none";
-        tooltip.style.background = "rgba(20, 20, 20, 0.9)";
-        tooltip.style.color = "#ffffff";
-        tooltip.style.padding = "6px 8px";
-        tooltip.style.borderRadius = "6px";
-        tooltip.style.fontSize = "12px";
-        tooltip.style.fontFamily = "ui-sans-serif, system-ui, -apple-system";
-        tooltip.style.lineHeight = "1.35";
-        tooltip.style.zIndex = "1000";
-        tooltip.style.display = "none";
-        el.style.position = "relative";
-        el.appendChild(tooltip);
-
-        const hideTooltip = () => {
-          tooltip.style.display = "none";
-        };
-
-        const AA3_TO_AA1 = {
-          ALA: "A", ARG: "R", ASN: "N", ASP: "D", CYS: "C",
-          GLN: "Q", GLU: "E", GLY: "G", HIS: "H", ILE: "I",
-          LEU: "L", LYS: "K", MET: "M", MSE: "M", PHE: "F",
-          PRO: "P", SER: "S", THR: "T", TRP: "W", TYR: "Y", VAL: "V",
-        };
-
-        const effectMapForCurrentSelection = () => {
-          const raw = selectedEffectMap();
-          try {
-            return JSON.parse(raw || "{}");
-          } catch (_err) {
-            return {};
-          }
-        };
-
-        let atomClickedInCycle = false;
-
-        const showTooltip = (atom, event) => {
-          if (!atom) return;
-          const mode = model.get("color_mode");
-          const agg = model.get("aggregation_mode");
-          const effects = effectMapForCurrentSelection();
-          const key = String(atom.resi);
-          const value = Number(effects[key]);
-          const valueText = Number.isFinite(value) ? value.toFixed(4) : "NA";
-          const resn = String(atom.resn || "").toUpperCase();
-          const wtAA = AA3_TO_AA1[resn] || "?";
-
-          tooltip.innerHTML =
-            `<div><strong>Chain</strong>: ${atom.chain ?? "?"}</div>` +
-            `<div><strong>Residue</strong>: ${atom.resi}</div>` +
-            `<div><strong>WT AA</strong>: ${wtAA} (${resn || "NA"})</div>` +
-            `<div><strong>Mode</strong>: ${mode}</div>` +
-            `<div><strong>Summary</strong>: ${agg}</div>` +
-            `<div><strong>Value</strong>: ${valueText}</div>`;
-
-          const rect = host.getBoundingClientRect();
-          const clientX = event?.clientX ?? event?.pageX ?? (rect.left + rect.width / 2);
-          const clientY = event?.clientY ?? event?.pageY ?? (rect.top + rect.height / 2);
-          const x = clientX - rect.left + 10;
-          const y = clientY - rect.top + 10;
-
-          tooltip.style.left = `${Math.max(8, Math.min(rect.width - 180, x))}px`;
-          tooltip.style.top = `${Math.max(8, Math.min(rect.height - 110, y))}px`;
-          tooltip.style.display = "block";
-        };
-
-        const getColorForValue = (mode, value, lo, hi) => {
-          if (!Number.isFinite(value)) return "#d2d2d2";
-          const span = hi - lo || 1;
-          const t = clamp01((value - lo) / span);
-          const stops = mode === "chirality" ? chiralityStops : conversionStops;
-          return interpolateRgbStops(stops, t);
-        };
-
-        const applyRepresentation = () => {
-          viewer.removeAllSurfaces();
-          viewer.setStyle({}, {
-            cartoon: { color: "#bfbfbf", opacity: 0.95 },
-            stick: { hidden: true },
-            sphere: { hidden: true },
-            line: { hidden: true },
-          });
-
-          // Show non-water hetero atoms (cofactor/ligands) as ball-and-stick.
-          viewer.setStyle(
-            { hetflag: true, not: { resn: ["HOH", "WAT", "H2O", "DOD"] } },
-            {
-              stick: { radius: 0.2, colorscheme: "Jmol" },
-              sphere: { scale: 0.25, colorscheme: "Jmol" },
-            },
-          );
-        };
-
-        const selectedEffectMap = () => {
-          const mode = model.get("color_mode");
-          const agg = model.get("aggregation_mode");
-          if (mode === "chirality") {
-            return agg === "max"
-              ? model.get("effects_chirality_max")
-              : model.get("effects_chirality_mean");
-          }
-          return agg === "max"
-            ? model.get("effects_conversion_max")
-            : model.get("effects_conversion_mean");
-        };
-
-        const recolor = () => {
-          const mode = model.get("color_mode");
-          const raw = selectedEffectMap();
-
-          let effects = {};
-          try {
-            effects = JSON.parse(raw || "{}");
-          } catch (_err) {
-            effects = {};
-          }
-
-          const numericVals = Object.values(effects)
-            .map((x) => Number(x))
-            .filter((x) => Number.isFinite(x));
-          const lo = numericVals.length ? Math.min(...numericVals) : 0;
-          const hi = numericVals.length ? Math.max(...numericVals) : 1;
-
-          applyRepresentation();
-
-          viewer.addSurface(
-            $3D.SurfaceType.MS,
-            {
-              opacity: 0.92,
-              colorfunc: (atom) => {
-                const key = String(atom.resi);
-                const value = Number(effects[key]);
-                return getColorForValue(mode, value, lo, hi);
-              },
-            },
-            proteinSel,
-          );
-
-          viewer.setStyle(
-            proteinSel,
-            {
-              cartoon: {
-                colorfunc: (atom) => {
-                  const key = String(atom.resi);
-                  const value = Number(effects[key]);
-                  return getColorForValue(mode, value, lo, hi);
-                },
-                opacity: 0.95,
-              },
-            },
-          );
-
-          viewer.zoomTo();
-          viewer.render();
-        };
-
-
-        const bindBackgroundClickToHide = () => {
-          const canvas = host.querySelector("canvas");
-          if (!canvas) return;
-          if (canvas.dataset.tooltipHideBound === "1") return;
-
-          const onCanvasClick = () => {
-            // Let atom click handlers run first, then decide whether background was clicked.
-            setTimeout(() => {
-              if (!atomClickedInCycle) {
-                hideTooltip();
-              }
-              atomClickedInCycle = false;
-            }, 0);
-          };
-
-          canvas.addEventListener("click", onCanvasClick);
-          canvas.dataset.tooltipHideBound = "1";
-        };
-
-        const reloadStructure = () => {
-          viewer.removeAllModels();
-          viewer.addModel(model.get("pdb_text"), "pdb");
-          viewer.setClickable({}, true, (atom, _viewer, event) => {
-            atomClickedInCycle = true;
-            showTooltip(atom, event);
-          });
-          bindBackgroundClickToHide();
-          recolor();
-        };
-
-        reloadStructure();
-
-        model.on("change:pdb_text", reloadStructure);
-        model.on("change:color_mode", recolor);
-        model.on("change:aggregation_mode", recolor);
-        model.on("change:effects_conversion_mean", recolor);
-        model.on("change:effects_conversion_max", recolor);
-        model.on("change:effects_chirality_mean", recolor);
-        model.on("change:effects_chirality_max", recolor);
-        model.on("change:color_mode", hideTooltip);
-        model.on("change:aggregation_mode", hideTooltip);
-      },
-    };
-    """
-
-    return (ProteinStructureViewer,)
 
 
 @app.cell(hide_code=True)
@@ -906,7 +622,7 @@ def structure_viewer_markdown(mo):
     mo.md(r"""
     ## Interactive structure coloring
 
-    Use the controls in the next cell, then inspect the structure below.
+    Use the controls in the next cell, read the legend, then inspect the **Cα backbone** plot rendered below the legend.
 
     - **Color mode:**
       - `conversion` maps activity-like signal
@@ -994,39 +710,181 @@ def structure_viewer_color_legend(
 
 
 @app.cell(hide_code=True)
-def protein_structure_viewer_init(
-    ProteinStructureViewer,
+def protein_ca_backbone_svg_show(
+    aggregation_mode_dropdown,
+    color_mode_dropdown,
     effects_chirality_max_json,
     effects_chirality_mean_json,
     effects_conversion_max_json,
     effects_conversion_mean_json,
+    json,
+    math,
+    mo,
     pdb_chain,
     pdb_text,
 ):
-    structure_viewer = ProteinStructureViewer(
-        pdb_text=pdb_text,
-        pdb_chain=pdb_chain,
-        effects_conversion_mean=effects_conversion_mean_json,
-        effects_conversion_max=effects_conversion_max_json,
-        effects_chirality_mean=effects_chirality_mean_json,
-        effects_chirality_max=effects_chirality_max_json,
-        color_mode="conversion",
-        aggregation_mode="mean",
-    )
-    return (structure_viewer,)
+    def parse_ca_trace(text: str, chain: str) -> list[tuple[float, float, float, int]]:
+        by_res: dict[int, tuple[float, float, float]] = {}
+        for line in text.splitlines():
+            if len(line) < 54:
+                continue
+            if line[0:6].strip() != "ATOM":
+                continue
+            if line[21:22] != chain:
+                continue
+            if line[12:16].strip() != "CA":
+                continue
+            try:
+                resi = int(line[22:26])
+                x = float(line[30:38])
+                y = float(line[38:46])
+                z = float(line[46:54])
+            except ValueError:
+                continue
+            by_res[resi] = (x, y, z)
+        return [(by_res[r][0], by_res[r][1], by_res[r][2], r) for r in sorted(by_res)]
 
+    def select_effect_map() -> dict[str, float]:
+        mode = color_mode_dropdown.value
+        agg = aggregation_mode_dropdown.value
+        if mode == "chirality":
+            raw = (
+                effects_chirality_max_json
+                if agg == "max"
+                else effects_chirality_mean_json
+            )
+        else:
+            raw = (
+                effects_conversion_max_json
+                if agg == "max"
+                else effects_conversion_mean_json
+            )
+        try:
+            m = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            return {}
+        out: dict[str, float] = {}
+        for k, v in m.items():
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv):
+                out[str(k)] = fv
+        return out
 
-@app.cell(hide_code=True)
-def protein_structure_viewer_show(
-    aggregation_mode_dropdown,
-    color_mode_dropdown,
-    mo,
-    structure_viewer,
-):
-    structure_viewer.color_mode = color_mode_dropdown.value
-    structure_viewer.aggregation_mode = aggregation_mode_dropdown.value
-    mo.ui.anywidget(structure_viewer)
-    return
+    def clamp01(x: float) -> float:
+        return max(0.0, min(1.0, x))
+
+    def lerp(a: float, b: float, t: float) -> float:
+        return a + (b - a) * t
+
+    def interp_rgb(
+        stops: list[tuple[float, tuple[int, int, int]]], t_raw: float
+    ) -> tuple[int, int, int]:
+        t = clamp01(t_raw)
+        left = stops[0]
+        right = stops[-1]
+        for i in range(1, len(stops)):
+            if t <= stops[i][0]:
+                left = stops[i - 1]
+                right = stops[i]
+                break
+        denom = (right[0] - left[0]) or 1.0
+        lt = clamp01((t - left[0]) / denom)
+        r = int(round(lerp(float(left[1][0]), float(right[1][0]), lt)))
+        g = int(round(lerp(float(left[1][1]), float(right[1][1]), lt)))
+        b = int(round(lerp(float(left[1][2]), float(right[1][2]), lt)))
+        return r, g, b
+
+    conversion_stops = [
+        (0.0, (49, 54, 149)),
+        (0.35, (69, 117, 180)),
+        (0.5, (247, 247, 247)),
+        (0.7, (253, 174, 97)),
+        (1.0, (165, 0, 38)),
+    ]
+    chirality_stops = [
+        (0.0, (94, 60, 153)),
+        (0.35, (178, 171, 210)),
+        (0.5, (247, 247, 247)),
+        (0.7, (253, 184, 99)),
+        (1.0, (230, 97, 1)),
+    ]
+
+    def rgb_for_value(
+        mode: str, value: float | None, lo: float, hi: float
+    ) -> str:
+        if value is None or not math.isfinite(value):
+            return "#d2d2d2"
+        span = hi - lo or 1.0
+        t = clamp01((value - lo) / span)
+        stops = chirality_stops if mode == "chirality" else conversion_stops
+        r, g, b = interp_rgb(stops, t)
+        return f"#{r:02x}{g:02x}{b:02x}"
+
+    def project(x: float, y: float, z: float) -> tuple[float, float]:
+        ry = 0.55
+        rx = 0.45
+        cy, sy = math.cos(ry), math.sin(ry)
+        cx, sx = math.cos(rx), math.sin(rx)
+        x1 = cy * x + sy * z
+        z1 = -sy * x + cy * z
+        u = cx * x1 - sx * z1
+        v = sx * x1 + cx * z1
+        return u, v
+
+    trace = parse_ca_trace(pdb_text, pdb_chain)
+    if len(trace) < 2:
+        out = mo.md("_No Cα atoms found for that chain in the PDB._")
+    else:
+        effects = select_effect_map()
+        effect_vals = list(effects.values())
+        lo = min(effect_vals) if effect_vals else 0.0
+        hi = max(effect_vals) if effect_vals else 1.0
+        color_mode = color_mode_dropdown.value
+
+        projected: list[tuple[float, float, int]] = []
+        for x, y, z, resi in trace:
+            u, v = project(x, y, z)
+            projected.append((u, v, resi))
+        us = [p[0] for p in projected]
+        vs = [p[1] for p in projected]
+        proj_umin, proj_umax = min(us), max(us)
+        proj_vmin, proj_vmax = min(vs), max(vs)
+        pad = 24.0
+        w, h = 920.0, 560.0
+        du = (proj_umax - proj_umin) or 1.0
+        dv = (proj_vmax - proj_vmin) or 1.0
+        scale = min((w - 2 * pad) / du, (h - 2 * pad) / dv)
+
+        def sx(u: float) -> float:
+            return pad + (u - proj_umin) * scale
+
+        def sy(v: float) -> float:
+            return pad + (proj_vmax - v) * scale
+
+        parts: list[str] = [
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {int(w)} {int(h)}">',
+            f'<rect width="100%" height="100%" fill="#ffffff"/>',
+        ]
+        for seg_idx in range(len(projected) - 1):
+            u1, v1, r1 = projected[seg_idx]
+            u2, v2, r2 = projected[seg_idx + 1]
+            if r2 != r1 + 1:
+                continue
+            k1 = str(r1)
+            val1 = effects.get(k1)
+            col = rgb_for_value(color_mode, val1, lo, hi)
+            xa, ya = sx(u1), sy(v1)
+            xb, yb = sx(u2), sy(v2)
+            parts.append(
+                f'<line x1="{xa:.2f}" y1="{ya:.2f}" x2="{xb:.2f}" y2="{yb:.2f}" '
+                f'stroke="{col}" stroke-width="3" stroke-linecap="round"/>'
+            )
+        parts.append("</svg>")
+        out = mo.Html("".join(parts))
+    out
 
 
 @app.cell(hide_code=True)
@@ -1042,8 +900,8 @@ def viewer_validation_markdown(mo):
     mo.md(r"""
     ## Visualization consistency check
 
-    We close by validating that selected tooltip values match the aggregated Polars tables.
-    This confirms the structural colors and annotations are faithful to the underlying data.
+    We close by validating that the residue-level JSON maps match the aggregated Polars tables.
+    This confirms the colors used in the Python/SVG backbone view are faithful to the underlying data.
     """)
     return
 
