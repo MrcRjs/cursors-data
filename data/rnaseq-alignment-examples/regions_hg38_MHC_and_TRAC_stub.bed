@@ -1,0 +1,5 @@
+browser position chr6:31320000-31330000
+# Example immunology-oriented intervals (GRCh38 / hg38).
+# Verify coordinates against your reference before interpreting counts.
+chr6	28510120	33480577	HLA_MHC_region_hg38_coarse
+chr14	22530000	22560000	TRAC_TRDC_proximal_stub_hg38

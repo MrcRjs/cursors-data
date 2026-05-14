@@ -3,6 +3,8 @@
 #     "marimo",
 #     "plotly==6.7.0",
 #     "polars==1.40.1",
+#     "numpy",
+#     "pysam>=0.22",
 # ]
 # requires-python = ">=3.13"
 # ///
@@ -20,10 +22,13 @@ def notebook_imports():
     from pathlib import Path
 
     import marimo as mo
-    import polars as pl
+    import numpy as np
     import plotly.graph_objects as go
+    import polars as pl
+    import pysam
+    from plotly.subplots import make_subplots
 
-    return Path, go, json, math, mo, pl
+    return Path, go, json, make_subplots, math, mo, np, pl, pysam
 
 
 @app.cell(hide_code=True)
@@ -946,6 +951,497 @@ def structure_viewer_spot_check_verify(
             }
         )
     pl.DataFrame(spot_rows)
+    return
+
+
+@app.cell(hide_code=True)
+def synthetic_omics_intro_markdown(mo):
+    mo.md(r"""
+    # Synthetic omics: toy BAM + simulated protein abundance
+
+    The repo ships **tiny** synthetic assets under `data/synthetic-omics/` (regenerate with
+    `uv run scripts/synthetic_omics/generate_demo_assets.py`). Use the **BAM** for alignment QC
+    charts; **CRAM** is written only when `samtools` is available on the machine that ran the
+    generator. The CSV mimics **log2 protein intensity** across stimulation conditions for quick
+    immunology-style plots (not real MS quantification).
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def synthetic_omics_file_paths(Path):
+    _root = Path("data/synthetic-omics")
+    synthetic_bam_path = _root / "alignments" / "mini_demo.bam"
+    synthetic_cram_path = _root / "alignments" / "mini_demo.cram"
+    synthetic_protein_csv_path = _root / "tables" / "protein_abundance_simulated.csv"
+    synthetic_reference_fasta_path = _root / "reference" / "mini_chr.fa"
+    return (
+        synthetic_bam_path,
+        synthetic_cram_path,
+        synthetic_protein_csv_path,
+        synthetic_reference_fasta_path,
+    )
+
+
+@app.cell(hide_code=True)
+def synthetic_cram_status_markdown(mo, synthetic_cram_path):
+    _has_cram = synthetic_cram_path.is_file()
+    mo.md(
+        f"**CRAM on disk:** `{'yes' if _has_cram else 'no'}` (`{synthetic_cram_path.name}`). "
+        "Open CRAM in IGV or `pysam` with the same FASTA used at alignment time (`mini_chr.fa`)."
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def load_simulated_protein_abundance(pl, synthetic_protein_csv_path):
+    df_simulated_protein_long = pl.read_csv(synthetic_protein_csv_path)
+    df_simulated_protein_long
+    return (df_simulated_protein_long,)
+
+
+@app.cell(hide_code=True)
+def build_simulated_protein_wide_matrix(df_simulated_protein_long, pl):
+    _pivot = df_simulated_protein_long.pivot(
+        values="abundance_log2",
+        index="sample_id",
+        on="gene",
+    )
+    _meta = df_simulated_protein_long.select(["sample_id", "condition"]).unique()
+    df_simulated_protein_wide = _pivot.join(_meta, on="sample_id", how="left")
+    df_simulated_protein_wide
+    return (df_simulated_protein_wide,)
+
+
+@app.cell(hide_code=True)
+def scan_synthetic_bam_reads(pysam, pl, synthetic_bam_path):
+    _rows = []
+    with pysam.AlignmentFile(str(synthetic_bam_path), "rb") as af:
+        for _aln in af:
+            _rows.append(
+                {
+                    "qname": _aln.query_name,
+                    "flag": _aln.flag,
+                    "ref": _aln.reference_name or "*",
+                    "pos": _aln.reference_start + 1 if _aln.reference_id >= 0 else None,
+                    "mapq": _aln.mapping_quality,
+                    "is_secondary": _aln.is_secondary,
+                    "is_supplementary": _aln.is_supplementary,
+                    "is_unmapped": _aln.is_unmapped,
+                }
+            )
+    df_synthetic_bam_reads = pl.DataFrame(_rows)
+    df_synthetic_bam_reads
+    return (df_synthetic_bam_reads,)
+
+
+@app.cell(hide_code=True)
+def figure_simulated_protein_violin_facets(df_simulated_protein_long, go, make_subplots):
+    _genes_panel = ["CD3E", "IFNG", "NFKB1", "PDCD1"]
+    _sub_df = df_simulated_protein_long.filter(pl.col("gene").is_in(_genes_panel))
+    fig_syn_violin = make_subplots(rows=2, cols=2, subplot_titles=_genes_panel)
+    _grid_pos = [(1, 1), (1, 2), (2, 1), (2, 2)]
+    for _gene_sym, (_gr, _gc) in zip(_genes_panel, _grid_pos):
+        _gdf = _sub_df.filter(pl.col("gene") == _gene_sym)
+        fig_syn_violin.add_trace(
+            go.Violin(
+                x=_gdf["condition"].to_list(),
+                y=_gdf["abundance_log2"].to_list(),
+                box_visible=True,
+                meanline_visible=True,
+                name=_gene_sym,
+                showlegend=False,
+            ),
+            row=_gr,
+            col=_gc,
+        )
+    fig_syn_violin.update_layout(
+        title="Simulated protein intensity by condition (selected genes)",
+        height=640,
+        violingroupgap=0.05,
+    )
+    fig_syn_violin
+    return
+
+
+@app.cell(hide_code=True)
+def figure_simulated_protein_heatmap_top_variance(df_simulated_protein_long, go, pl):
+    _var_tbl = (
+        df_simulated_protein_long.group_by("gene")
+        .agg(pl.col("abundance_log2").var().alias("gv"))
+        .sort("gv", descending=True)
+        .head(18)
+    )
+    _top_genes_list = _var_tbl["gene"].to_list()
+    _pivot_df = (
+        df_simulated_protein_long.filter(pl.col("gene").is_in(_top_genes_list))
+        .pivot(values="abundance_log2", index="sample_id", on="gene")
+        .sort("sample_id")
+    )
+    _ordered = [g for g in _top_genes_list if g in _pivot_df.columns]
+    _pivot_df = _pivot_df.select(["sample_id"] + _ordered)
+    _z_data = _pivot_df.drop("sample_id").to_numpy().astype(float)
+    _x_labels = _ordered
+    _y_labels = _pivot_df["sample_id"].to_list()
+    fig_syn_heatmap_tv = go.Figure(
+        data=go.Heatmap(
+            z=_z_data,
+            x=_x_labels,
+            y=_y_labels,
+            colorscale="Viridis",
+            colorbar=dict(title="log2 intensity"),
+        )
+    )
+    fig_syn_heatmap_tv.update_layout(title="Top variable proteins × samples", height=520, xaxis_title="gene")
+    fig_syn_heatmap_tv
+    return
+
+
+@app.cell(hide_code=True)
+def figure_simulated_pca_by_condition(df_simulated_protein_wide, go, np, pl):
+    _gene_mtx = df_simulated_protein_wide.drop("sample_id", "condition")
+    _Xmat = _gene_mtx.to_numpy().astype(float)
+    _Xmat = _Xmat - _Xmat.mean(axis=0, keepdims=True)
+    _u_svd, _, _ = np.linalg.svd(_Xmat, full_matrices=False)
+    _pcs = _u_svd[:, :2]
+    _conds = df_simulated_protein_wide["condition"].to_list()
+    _sids = df_simulated_protein_wide["sample_id"].to_list()
+    fig_syn_pca = go.Figure(
+        data=go.Scatter(
+            x=_pcs[:, 0],
+            y=_pcs[:, 1],
+            mode="markers",
+            marker=dict(size=11, opacity=0.85),
+            text=[f"{s}<br>{c}" for s, c in zip(_sids, _conds)],
+            hovertemplate="%{text}<extra></extra>",
+        )
+    )
+    fig_syn_pca.update_layout(
+        title="PCA on simulated protein matrix (rows = samples)",
+        xaxis_title="PC1",
+        yaxis_title="PC2",
+        height=520,
+    )
+    fig_syn_pca
+    return
+
+
+@app.cell(hide_code=True)
+def figure_simulated_volcano_ifng_vs_control(df_simulated_protein_long, go, pl):
+    _tab_ctrl = (
+        df_simulated_protein_long.filter(pl.col("condition") == "control")
+        .group_by("gene")
+        .agg(pl.col("abundance_log2").mean().alias("m0"))
+    )
+    _tab_ifn = (
+        df_simulated_protein_long.filter(pl.col("condition") == "IFNg")
+        .group_by("gene")
+        .agg(pl.col("abundance_log2").mean().alias("m1"))
+    )
+    _df_volc = (
+        _tab_ctrl.join(_tab_ifn, on="gene", how="inner")
+        .with_columns((pl.col("m1") - pl.col("m0")).alias("log2fc"))
+        .with_columns((0.35 + pl.col("log2fc").abs() * 1.15).alias("neglog10p"))
+    )
+    fig_syn_volcano = go.Figure(
+        data=go.Scatter(
+            x=_df_volc["log2fc"].to_list(),
+            y=_df_volc["neglog10p"].to_list(),
+            mode="markers",
+            text=_df_volc["gene"].to_list(),
+            marker=dict(size=9, opacity=0.7),
+            hovertemplate="gene=%{text}<br>log2fc=%{x:.2f}<br>neglog10p=%{y:.2f}<extra></extra>",
+        )
+    )
+    fig_syn_volcano.update_layout(
+        title="Volcano-style view (IFNg vs control; y-axis is synthetic emphasis, not real p-values)",
+        xaxis_title="log2 fold-change (mean IFNg − mean control)",
+        yaxis_title="synthetic −log10 p",
+        height=520,
+    )
+    fig_syn_volcano
+    return
+
+
+@app.cell(hide_code=True)
+def figure_simulated_ma_ifng_vs_control(df_simulated_protein_long, go, pl):
+    _t0 = (
+        df_simulated_protein_long.filter(pl.col("condition") == "control")
+        .group_by("gene")
+        .agg(pl.col("abundance_log2").mean().alias("m0"))
+    )
+    _t1 = (
+        df_simulated_protein_long.filter(pl.col("condition") == "IFNg")
+        .group_by("gene")
+        .agg(pl.col("abundance_log2").mean().alias("m1"))
+    )
+    _df_ma = _t0.join(_t1, on="gene", how="inner").with_columns(
+        (0.5 * (pl.col("m0") + pl.col("m1"))).alias("A"),
+        (pl.col("m1") - pl.col("m0")).alias("M"),
+    )
+    fig_syn_ma = go.Figure(
+        data=go.Scatter(
+            x=_df_ma["A"].to_list(),
+            y=_df_ma["M"].to_list(),
+            mode="markers",
+            text=_df_ma["gene"].to_list(),
+            marker=dict(size=8, opacity=0.65),
+            hovertemplate="gene=%{text}<extra></extra>",
+        )
+    )
+    fig_syn_ma.update_layout(title="MA-style (IFNg vs control)", xaxis_title="A = mean intensity", yaxis_title="M = difference", height=500)
+    fig_syn_ma
+    return
+
+
+@app.cell(hide_code=True)
+def figure_simulated_mean_abundance_by_condition(df_simulated_protein_long, go, pl):
+    _df_agg_cond = (
+        df_simulated_protein_long.group_by("condition")
+        .agg(pl.col("abundance_log2").mean().alias("mu"))
+        .sort("condition")
+    )
+    fig_syn_cond_bar = go.Figure(
+        data=go.Bar(
+            x=_df_agg_cond["condition"].to_list(),
+            y=_df_agg_cond["mu"].to_list(),
+            marker=dict(color=["#636EFA", "#EF553B", "#00CC96", "#AB63FA"]),
+        )
+    )
+    fig_syn_cond_bar.update_layout(title="Global mean log2 intensity by condition", yaxis_title="mean log2", height=420)
+    fig_syn_cond_bar
+    return
+
+
+@app.cell(hide_code=True)
+def figure_simulated_sample_correlation_heatmap(df_simulated_protein_wide, go, np, pl):
+    _sample_ids = df_simulated_protein_wide["sample_id"].to_list()
+    _num_mat = df_simulated_protein_wide.drop("sample_id", "condition").to_numpy().astype(float)
+    _corr_mat = np.corrcoef(_num_mat)
+    fig_syn_corr = go.Figure(
+        data=go.Heatmap(
+            z=_corr_mat,
+            x=_sample_ids,
+            y=_sample_ids,
+            colorscale="RdBu_r",
+            zmid=0,
+            colorbar=dict(title="Pearson r"),
+        )
+    )
+    fig_syn_corr.update_layout(title="Sample–sample correlation (based on simulated protein vector)", height=640)
+    fig_syn_corr
+    return
+
+
+@app.cell(hide_code=True)
+def figure_simulated_line_genes_across_samples(df_simulated_protein_long, go, pl):
+    _genes_line = ["STAT1", "IL6", "FOXP3", "CD8A", "GZMB"]
+    _sub_ln = (
+        df_simulated_protein_long.filter(pl.col("gene").is_in(_genes_line))
+        .sort(["gene", "sample_id"])
+    )
+    fig_syn_lines = go.Figure()
+    for _gx in _genes_line:
+        _sdf = _sub_ln.filter(pl.col("gene") == _gx)
+        fig_syn_lines.add_trace(
+            go.Scatter(
+                x=_sdf["sample_id"].to_list(),
+                y=_sdf["abundance_log2"].to_list(),
+                mode="lines+markers",
+                name=_gx,
+            )
+        )
+    fig_syn_lines.update_layout(
+        title="Line profiles across samples (selected genes)",
+        xaxis_title="sample",
+        yaxis_title="log2 intensity",
+        height=560,
+        xaxis=dict(tickangle=45),
+    )
+    fig_syn_lines
+    return
+
+
+@app.cell(hide_code=True)
+def figure_simulated_box_ifng_markers(df_simulated_protein_long, go, pl):
+    _genes_box = ["IFNG", "STAT1", "CXCL9"]
+    _sub_bx = df_simulated_protein_long.filter(pl.col("gene").is_in(_genes_box))
+    fig_syn_box = go.Figure()
+    for _bx_g in _genes_box:
+        _bx_df = _sub_bx.filter(pl.col("gene") == _bx_g)
+        fig_syn_box.add_trace(
+            go.Box(
+                y=_bx_df["abundance_log2"].to_list(),
+                x=_bx_df["condition"].to_list(),
+                name=_bx_g,
+                boxmean="sd",
+            )
+        )
+    fig_syn_box.update_layout(
+        title="IFNg program markers by condition",
+        boxmode="group",
+        height=480,
+        yaxis_title="log2 intensity",
+    )
+    fig_syn_box
+    return
+
+
+@app.cell(hide_code=True)
+def figure_simulated_gene_mean_vs_variance(df_simulated_protein_long, go, pl):
+    _gene_stats = df_simulated_protein_long.group_by("gene").agg(
+        pl.col("abundance_log2").mean().alias("mu"),
+        pl.col("abundance_log2").std().alias("sigma"),
+    )
+    fig_syn_mu_sigma = go.Figure(
+        data=go.Scatter(
+            x=_gene_stats["mu"].to_list(),
+            y=_gene_stats["sigma"].to_list(),
+            mode="markers",
+            text=_gene_stats["gene"].to_list(),
+            marker=dict(size=10, opacity=0.65, color=_gene_stats["sigma"].to_list(), colorscale="Turbo", showscale=True),
+            hovertemplate="gene=%{text}<br>mean=%{x:.2f}<br>std=%{y:.2f}<extra></extra>",
+        )
+    )
+    fig_syn_mu_sigma.update_layout(title="Gene-wise mean vs dispersion", xaxis_title="mean log2", yaxis_title="std dev", height=500)
+    fig_syn_mu_sigma
+    return
+
+
+@app.cell(hide_code=True)
+def figure_synthetic_bam_reads_per_reference(df_synthetic_bam_reads, go, pl):
+    _ref_counts = (
+        df_synthetic_bam_reads.filter(~pl.col("is_unmapped"))
+        .group_by("ref")
+        .agg(pl.len().alias("reads"))
+        .sort("ref")
+    )
+    fig_syn_bam_ref = go.Figure(
+        data=go.Bar(x=_ref_counts["ref"].to_list(), y=_ref_counts["reads"].to_list(), marker=dict(color="#2a9d8f"))
+    )
+    fig_syn_bam_ref.update_layout(title="Toy BAM: aligned records per reference sequence", yaxis_title="count", height=400)
+    fig_syn_bam_ref
+    return
+
+
+@app.cell(hide_code=True)
+def figure_synthetic_bam_mapq_distribution(df_synthetic_bam_reads, go, pl):
+    _mq_list = df_synthetic_bam_reads.filter(~pl.col("is_secondary"))["mapq"].to_list()
+    fig_syn_mapq = go.Figure(data=go.Histogram(x=_mq_list, nbinsx=20, marker=dict(color="#e76f51")))
+    fig_syn_mapq.update_layout(title="MAPQ distribution (excluding secondary)", xaxis_title="MAPQ", yaxis_title="reads", height=400)
+    fig_syn_mapq
+    return
+
+
+@app.cell(hide_code=True)
+def figure_synthetic_bam_alignment_start_histogram(df_synthetic_bam_reads, go, pl):
+    _pos_list = df_synthetic_bam_reads.filter(pl.col("pos").is_not_null())["pos"].to_list()
+    fig_syn_start_hist = go.Figure(data=go.Histogram(x=_pos_list, nbinsx=30, marker=dict(color="#264653")))
+    fig_syn_start_hist.update_layout(title="1-based alignment start positions (toy library)", xaxis_title="position", height=400)
+    fig_syn_start_hist
+    return
+
+
+@app.cell(hide_code=True)
+def figure_synthetic_bam_flag_composition(df_synthetic_bam_reads, go, pl):
+    _n_pri = df_synthetic_bam_reads.filter(~pl.col("is_secondary")).height
+    _n_sec = df_synthetic_bam_reads.filter(pl.col("is_secondary")).height
+    fig_syn_pie = go.Figure(
+        data=go.Pie(
+            labels=["primary", "secondary"],
+            values=[_n_pri, _n_sec],
+            hole=0.35,
+        )
+    )
+    fig_syn_pie.update_layout(title="Primary vs secondary alignments (toy BAM)", height=420)
+    fig_syn_pie
+    return
+
+
+@app.cell(hide_code=True)
+def figure_synthetic_bam_multi_panel_dashboard(df_synthetic_bam_reads, df_simulated_protein_long, go, make_subplots, pl):
+    _rpr = (
+        df_synthetic_bam_reads.filter(~pl.col("is_unmapped"))
+        .group_by("ref")
+        .agg(pl.len().alias("n"))
+    )
+    _mq_series = df_synthetic_bam_reads.filter(~pl.col("is_secondary"))["mapq"]
+    _cmean = (
+        df_simulated_protein_long.group_by("condition")
+        .agg(pl.col("abundance_log2").mean().alias("mu"))
+        .sort("condition")
+    )
+    fig_syn_dash = make_subplots(
+        rows=2,
+        cols=2,
+        subplot_titles=("Reads per contig", "MAPQ histogram", "Mean protein by condition", "Reads: reverse strand fraction"),
+        specs=[[{"type": "bar"}, {"type": "histogram"}], [{"type": "bar"}, {"type": "bar"}]],
+    )
+    fig_syn_dash.add_trace(
+        go.Bar(x=_rpr["ref"].to_list(), y=_rpr["n"].to_list(), showlegend=False),
+        row=1,
+        col=1,
+    )
+    fig_syn_dash.add_trace(go.Histogram(x=_mq_series.to_list(), nbinsx=16, showlegend=False), row=1, col=2)
+    fig_syn_dash.add_trace(
+        go.Bar(
+            x=_cmean["condition"].to_list(),
+            y=_cmean["mu"].to_list(),
+            showlegend=False,
+            marker=dict(color="#7209b7"),
+        ),
+        row=2,
+        col=1,
+    )
+    _n_rev = df_synthetic_bam_reads.filter((pl.col("flag") & 16) != 0).height
+    _n_fwd = df_synthetic_bam_reads.filter((pl.col("flag") & 16) == 0).height
+    fig_syn_dash.add_trace(
+        go.Bar(x=["forward", "reverse"], y=[_n_fwd, _n_rev], showlegend=False, marker=dict(color=["#118ab2", "#06d6a0"])),
+        row=2,
+        col=2,
+    )
+    fig_syn_dash.update_layout(title_text="Combined QC dashboard (synthetic BAM + protein table)", height=720, showlegend=False)
+    fig_syn_dash
+    return
+
+
+@app.cell(hide_code=True)
+def figure_simulated_stacked_area_top_genes(df_simulated_protein_long, go, pl):
+    _top_sa = (
+        df_simulated_protein_long.group_by("gene")
+        .agg(pl.col("abundance_log2").var().alias("gv"))
+        .sort("gv", descending=True)
+        .head(8)["gene"]
+        .to_list()
+    )
+    _sub_st = df_simulated_protein_long.filter(pl.col("gene").is_in(_top_sa)).sort(["sample_id", "gene"])
+    _wide_st = _sub_st.pivot(values="abundance_log2", index="sample_id", on="gene").sort("sample_id")
+    _xs_st = _wide_st["sample_id"].to_list()
+    fig_syn_stack = go.Figure()
+    for _gc in [c for c in _wide_st.columns if c != "sample_id"]:
+        _yc = _wide_st[_gc].to_list()
+        fig_syn_stack.add_trace(go.Scatter(x=_xs_st, y=_yc, stackgroup="one", name=_gc, mode="lines"))
+    fig_syn_stack.update_layout(title="Stacked area (top variable genes, per-sample mean intensity)", height=520, xaxis=dict(tickangle=50))
+    fig_syn_stack
+    return
+
+
+@app.cell(hide_code=True)
+def figure_simulated_ecdf_by_condition(df_simulated_protein_long, go, pl):
+    fig_syn_ecdf = go.Figure()
+    for _cond_lab in (
+        df_simulated_protein_long["condition"].unique().sort().to_list()
+    ):
+        _ecdf_x = (
+            df_simulated_protein_long.filter(pl.col("condition") == _cond_lab)
+            .sort("abundance_log2")["abundance_log2"]
+            .to_list()
+        )
+        _n_ecdf = len(_ecdf_x)
+        _ecdf_y = [(i + 1) / _n_ecdf for i in range(_n_ecdf)] if _n_ecdf else []
+        fig_syn_ecdf.add_trace(go.Scatter(x=_ecdf_x, y=_ecdf_y, mode="lines", name=_cond_lab))
+    fig_syn_ecdf.update_layout(title="ECDF of all protein intensities by condition", xaxis_title="log2", yaxis_title="F(x)", height=480)
+    fig_syn_ecdf
     return
 
 
